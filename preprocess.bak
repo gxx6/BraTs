@@ -1,0 +1,183 @@
+import splitfolders # or import split_folders
+import os
+import numpy as np
+import nibabel as nib
+import glob
+from sklearn.preprocessing import MinMaxScaler
+import matplotlib.pyplot as plt
+from tifffile import imsave
+import random
+import torch.nn.functional as F
+import pandas as pd
+
+if __name__ == '__main__':
+    # 这个数据集目前，一个样本里有5张不同的图像， 分别是 flair   seg    t1（这是原图，按照博主的意思是说，舍弃原图，使用t1ce,flair,t2进行合并）   t1ce（这是原图经过对比增强后得到的图）   t2
+    # 设置基础训练集路径
+    scaler = MinMaxScaler()
+    TRAIN_DATASET_PATH = 'E://BraTS2020/MICCAI_BraTS2020_TrainingData/'
+
+
+    mask_file_path = 'E://BraTS2020/Input_data3Channels/masks/'
+    images_file_path = 'E://BraTS2020/Input_data3Channels/images/'
+
+    # 获取文件目录路径
+    masks_directory = os.path.dirname(mask_file_path)
+    images_directory = os.path.dirname(images_file_path)
+
+    # 检查目录是否存在，如果不存在，则创建它
+    if not os.path.exists(masks_directory):
+        os.makedirs(masks_directory)
+    if not os.path.exists(images_directory):
+        os.makedirs(images_directory)
+
+    t2_list = sorted(glob.glob(TRAIN_DATASET_PATH + '*//*t2.nii'))
+    t1ce_list = sorted(glob.glob(TRAIN_DATASET_PATH + '*//*t1ce.nii'))
+    flair_list = sorted(glob.glob(TRAIN_DATASET_PATH + '*//*flair.nii'))
+    mask_list = sorted(glob.glob(TRAIN_DATASET_PATH + '*//*seg.nii'))
+
+    useful_imgs = 0
+
+    for img in range(len(t2_list)):
+        # 加载图盘
+        temp_t2_img = nib.load(t2_list[img]).get_fdata()
+
+        # 归一化,就在此时的temp_t2_img是三维数据，需要先展平再处理
+        temp_t2_img = scaler.fit_transform(temp_t2_img.reshape(-1, temp_t2_img.shape[-1])).reshape(temp_t2_img.shape)
+
+        # t1ce
+        temp_t1ce_img = nib.load(t1ce_list[img]).get_fdata()
+        temp_t1ce_img = scaler.fit_transform(temp_t1ce_img.reshape(-1, temp_t1ce_img.shape[-1])).reshape(
+            temp_t1ce_img.shape)
+
+        temp_flare_img = nib.load(flair_list[img]).get_fdata()
+        temp_flare_img = scaler.fit_transform(temp_flare_img.reshape(-1, temp_flare_img.shape[-1])).reshape(
+            temp_flare_img.shape)
+
+        # 还没有加载seg。nii！！！
+        test_mask = nib.load(mask_list[img]).get_fdata()
+
+        # 这里将test_mask的类型转为无符号整形是为了节约内存空间，因为它只存储标号
+        test_mask = test_mask.astype(np.uint8)
+
+        # 因为seg文件中只有0,1,2,4，跳过了3，所以为了方便，将4修改为3
+        test_mask[test_mask == 4] = 3
+
+        # 三张试图都处理好了，现在要进行堆叠了
+        temp_combined_img = np.stack([temp_t2_img, temp_t1ce_img, temp_flare_img], axis=3)
+
+        # 现在处理掩码，这里有个优化逻辑是，加入当前掩码中的有效信息区域小于1%，那就说明这个样本是无效的，计算方式是0这个背景类的像素占比大于99%
+        test_mask = test_mask[56:184, 56:184, 13:141]
+        temp_combined_img = temp_combined_img[56:184, 56:184, 13:141]
+        value, counts = np.unique(test_mask, return_counts=True)
+
+        if (counts[0] / counts.sum()) < 0.99:
+            # 因为不确定后面使用什么损失函数，所以在这里先试用
+            print(f'I am useful! I am the {useful_imgs + 1} image')
+            useful_imgs += 1
+            print("")
+            # 这里我暂时没有将test_mask从12*128*128转换为128*128*128*4的形式
+            # test_mask = pd.get_dummies(test_mask,num_classes=4)
+            np.save(masks_directory + str(img) + '_mask.npy', test_mask)
+            np.save(images_directory + str(img) + '_image.npy', temp_combined_img)
+        else:
+            print("I am useless")
+
+    # 最后将 处理好的images和masks，划分训练集和验证集
+    input_files = 'E://BraTS2020/Input_data3Channels/'
+    output_files = 'E://BraTS2020/Input_dataTrain_val/'
+    splitfolders.ratio(input_files, output_files, seed=1337, ratio=[0.75, 0.25], group_prefix=None)
+
+
+    # #在正式预处理数据之前，先看一下数据长什么样
+    # test_image_flair = nib.load(TRAIN_DATASET_PATH + 'BraTS20_Training_001/BraTS20_Training_001_flair.nii').get_fdata()
+    # print(test_image_flair.max())
+    #
+    # #Scalers are applied to 1D so let us reshape and then reshape back to original shape.
+    # # 归一化操作只适用于2D数据，所以需要先将三维数据flatten到二维，作用完了之后再reshape成原来的形状  我的理解是保留了原始图片的通道数维度，把每个通道的平面数据压缩成1维，最后得到的就是个2D数据
+    # test_image_flair = scaler.fit_transform(test_image_flair.reshape(-1, test_image_flair.shape[-1])).reshape(test_image_flair.shape)
+    #
+    #
+    # test_image_t1ce = nib.load(TRAIN_DATASET_PATH + 'BraTS20_Training_001/BraTS20_Training_001_t1ce.nii').get_fdata()
+    # test_image_t1ce = scaler.fit_transform(test_image_t1ce.reshape(-1, test_image_t1ce.shape[-1])).reshape(test_image_t1ce.shape)
+    #
+    # test_image_t1 = nib.load(TRAIN_DATASET_PATH + 'BraTS20_Training_001/BraTS20_Training_001_t1.nii').get_fdata()
+    # test_image_t1 = scaler.fit_transform(test_image_t1.reshape(-1, test_image_t1.shape[-1])).reshape(test_image_t1.shape)
+    #
+    # test_image_t2 = nib.load(TRAIN_DATASET_PATH + 'BraTS20_Training_001/BraTS20_Training_001_t2.nii').get_fdata()
+    # test_image_t2 = scaler.fit_transform(test_image_t2.reshape(-1, test_image_t2.shape[-1])).reshape(test_image_t2.shape)
+    #
+    #
+    # #标签
+    # test_mask = nib.load(TRAIN_DATASET_PATH + 'BraTS20_Training_001/BraTS20_Training_001_seg.nii').get_fdata()
+    # test_mask = test_mask.astype(np.uint8)
+    #
+    # print(np.unique(test_mask))
+    #
+    # test_mask[test_mask == 4] = 3
+    #
+    # n_slice = random.randint(0, test_mask.shape[2]) # 这里的标签格式应该是 h*w*c，所以去最后一个通道，来随机取标签图
+    #
+    # plt.figure(figsize=(12,8))
+    #
+    # plt.subplot(231)
+    # plt.imshow(test_image_flair[:,:,n_slice], cmap='gray')
+    # plt.title('Image flair')
+    #
+    # plt.subplot(232)
+    # plt.imshow(test_image_t1[:,:,n_slice], cmap='gray')
+    # plt.title('Image t1')
+    #
+    # plt.subplot(233)
+    # plt.imshow(test_image_t1ce[:,:,n_slice], cmap='gray')
+    # plt.title('Image t1ce')
+    #
+    # plt.subplot(234)
+    # plt.imshow(test_image_t2[:,:,n_slice], cmap='gray')
+    # plt.title('Image t2')
+    #
+    # plt.subplot(235)
+    # plt.imshow(test_mask[:,:,n_slice])
+    # plt.title('Mask')
+    #
+    # plt.show()
+    #
+    # combined_x = np.stack([test_image_flair,test_image_t2,test_image_t1ce], axis=3)
+    #
+    # # 因为在某些样本的切片中，很大部分切片的肿瘤区域都比较小，所以将目前的图片尺寸剪裁到128*128*128
+    #
+    # combined_x = combined_x[56:184, 56:184, 13:141]
+    # test_mask = test_mask[56:184, 56:184, 13:141]
+    #
+    #
+    # n_slice = random.randint(0, test_mask.shape[2])
+    # plt.figure(figsize=(12,8))
+    #
+    # plt.subplot(231)
+    # plt.imshow(combined_x[:,:,n_slice,0], cmap='gray')
+    # plt.title('Image flair')
+    #
+    # plt.subplot(232)
+    # plt.imshow(combined_x[:,:,n_slice, 1], cmap='gray')
+    # plt.title('Image t2')
+    #
+    # plt.subplot(233)
+    # plt.imshow(combined_x[:,:,n_slice,2], cmap='gray')
+    # plt.title('Image t1ce')
+    #
+    # plt.subplot(234)
+    # plt.imshow(test_mask[:,:,n_slice])
+    # plt.title('Mask')
+    # plt.show()
+    #
+    # np.save('E://BraTS2020/' + 'combined001.npy', combined_x)
+    # my_img = np.load('E://BraTS2020/combined001.npy')
+    #
+    #
+    # # 关于这里是否要将test_mask从128*128*128 转换到128*128*128*4，这取决于使用哪种损失函数，对于Cross Entropy而言，不需要，因为Cross Entropy内部对于target的shape要求是[Batch, Depth, Height, Width]，这正好与模型的输出[Batch, C, D, H, W] 是自动对齐的，
+    # # 但是对于BCELogitsLoss和dice loss而言，这就需要提前转换，
+    # test_mask = F.one_hot(test_mask, num_classes=4)
+
+    # 以上都是为了了解当前的数据集，下面开始正式的数据预处理
+    ####################################################################################################################################################################################
+
+    # 指定保存文件的路径
